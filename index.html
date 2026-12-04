@@ -1,0 +1,87 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'none'; base-uri 'none'; form-action 'none'"><title>DiffDesk · Offline CSV compare</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#101725;color:#edf1f8;font:16px/1.5 system-ui,sans-serif}main{max-width:1050px;margin:auto;padding:clamp(16px,5vw,52px)}header p,.hint,small{color:#bbc6d8}h1{margin:0;font-size:clamp(40px,8vw,78px);letter-spacing:-.06em;line-height:1.1}.badge{color:#a4f4d7;font-size:.85rem;letter-spacing:.17em;text-transform:uppercase}.grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px}.panel{background:#172236;border:1px solid #394961;border-radius:13px;padding:15px}textarea{display:block;width:100%;min-height:145px;background:#0d1625;color:inherit;border:1px solid #52627b;border-radius:7px;padding:10px;font:14px/1.5 monospace;resize:vertical}label{font-weight:650}textarea,input{margin-top:6px}input,button{font:inherit;padding:8px 12px;border-radius:7px;border:1px solid #63748d;color:#edf1f8;background:#172236}button{cursor:pointer}button.primary{background:#a4f4d7;color:#10261f;font-weight:700}.controls{display:flex;flex-wrap:wrap;gap:9px;align-items:end;margin:15px 0}.controls label{display:grid}.wrap{overflow:auto}table{border-collapse:collapse;width:100%;text-align:left}td,th{vertical-align:top;padding:9px;border-bottom:1px solid #394961;overflow-wrap:anywhere}td:nth-child(3){white-space:pre-wrap}.error{color:#ffb4ad}.schema{color:#f1d88f}button:focus-visible,input:focus-visible,textarea:focus-visible{outline:3px solid #a4f4d7;outline-offset:3px}[hidden]{display:none!important}@media(max-width:650px){.grid{grid-template-columns:1fr}}
+</style><main><header><div class="badge">Local only · No upload</div><h1>DiffDesk</h1><p>Compare two CSV exports by ID. See what changed without uploading either file.</p></header><div class="grid">
+<section class="panel"><label for="before">01 / Before</label><textarea id="before" spellcheck="false" placeholder="Paste the older CSV"></textarea></section>
+<section class="panel"><label for="after">02 / After</label><textarea id="after" spellcheck="false" placeholder="Paste the newer CSV"></textarea></section>
+</div><div class="controls"><label for="key">Key column <input id="key" value="id" spellcheck="false"></label><button id="compare" class="primary">Compare</button><button id="sample">Load sample</button><button id="clear">Clear</button></div>
+<p class="hint"><small>Comma-separated UTF-8 text with headers. Keys are exact and case-sensitive. Data stays in this tab and is not saved. Maximum 1,000,000 characters per input.</small></p>
+<section class="panel" aria-labelledby="output-title"><h2 id="output-title">Comparison</h2><p id="status" role="status" aria-live="polite">Paste two CSV exports or load the sample.</p><p id="schema" class="schema" hidden></p><div class="wrap"><table id="table" hidden><thead><tr><th scope="col">Change</th><th scope="col">Key</th><th scope="col">Details</th></tr></thead><tbody id="rows"></tbody></table></div></section></main>
+<script id="engine">
+'use strict';
+function csv(input) {
+ if(input.length>1e6)throw Error('Input exceeds 1,000,000 characters.');
+ input=input.replace(/^\uFEFF/,'');
+ const rows=[];let row=[], cell='',mode=0;
+ const field=()=>{row.push(cell);cell='';mode=0};
+ const push=()=>{field();rows.push(row);row=[]};
+ for(let i=0;i<input.length;i++){
+  const c=input[i];
+  if(mode===1){if(c==='"'){if(input[i+1]==='"'){cell+='"';i++;}else mode=2;}else cell+=c;continue;}
+  if(c===',' ){field();continue;}
+  if(c==='\r'||c==='\n'){push();if(c==='\r'&&input[i+1]==='\n')i++;continue;}
+  if(mode===2)throw Error('Unexpected text after closing quote in record '+(rows.length+1)+'.');
+  if(c==='"'){if(cell!=='')throw Error('Unexpected quote in record '+(rows.length+1)+'.');mode=1;}
+  else cell+=c;
+ }
+ if(mode===1)throw Error('Unclosed quote in record '+(rows.length+1)+'.');
+ if(cell!==''||row.length||mode===2)push();
+ if(!rows.length)throw Error('No CSV header found.');
+ const names=rows.shift().map(s=>s.trim());
+ if(names.some(s=>!s)||new Set(names).size!==names.length)throw Error('Headers must be nonempty and unique.');
+ return {names,rows};
+}
+function diff(before,after,key){
+ function index(raw,side){try{
+  const {names,rows}=csv(raw), pos=names.indexOf(key), map=new Map();
+  if(pos<0)throw Error('Missing key column '+JSON.stringify(key)+'.');
+  rows.forEach((row,i)=>{
+   if(row.length!==names.length)throw Error('Wrong field count in record '+(i+2)+'.');
+   const id=row[pos];
+   if(!id.trim())throw Error('Empty key in record '+(i+2)+'.');
+   if(map.has(id))throw Error('Duplicate key '+JSON.stringify(id)+' in record '+(i+2)+'.');
+   map.set(id,new Map(names.map((name,j)=>[name,row[j]])));
+  }); return {names,map};
+ }catch(e){throw Error(side+': '+e.message);}}
+ const a=index(before,'Before'),b=index(after,'After');
+ const shared=a.names.filter(x=>x!==key&&b.names.includes(x));
+ const columnsAdded=b.names.filter(x=>!a.names.includes(x));
+ const columnsRemoved=a.names.filter(x=>!b.names.includes(x));
+ const changes=[];let added=0,removed=0,changed=0,same=0;
+ for(const [id,row] of a.map){
+  if(!b.map.has(id)){removed++;changes.push({kind:'Removed',id,details:[...row].filter(([k])=>k!==key).map(([k,v])=>k+': '+JSON.stringify(v))});continue;}
+  const next=b.map.get(id);
+  const details=shared.filter(k=>row.get(k)!==next.get(k)).map(k=>k+': '+JSON.stringify(row.get(k))+' → '+JSON.stringify(next.get(k)));
+  if(details.length){changed++;changes.push({kind:'Changed',id,details});}else same++;
+ }
+ for(const [id,row] of b.map){if(!a.map.has(id)){added++;changes.push({kind:'Added',id,details:[...row].filter(([k])=>k!==key).map(([k,v])=>k+': '+JSON.stringify(v))});}}
+ return {changes,added,removed,changed,same,columnsAdded,columnsRemoved};
+}
+</script><script>
+const $=id=>document.getElementById(id);
+function display(){
+ const status=$('status'),schema=$('schema'),rows=$('rows'),table=$('table');
+ rows.replaceChildren();table.hidden=true;schema.hidden=true;status.className='';
+ try{
+  const x=diff($('before').value,$('after').value,$('key').value.trim());
+  status.textContent=x.added+' added · '+x.removed+' removed · '+x.changed+' changed · '+x.same+' unchanged in shared columns';
+  if(x.columnsAdded.length||x.columnsRemoved.length){schema.textContent='Schema change · Added columns: '+(x.columnsAdded.join(', ')||'none')+' · Removed columns: '+(x.columnsRemoved.join(', ')||'none')+'. Row comparisons use shared columns only.';schema.hidden=false;}
+  for(const e of x.changes.slice(0,200)){
+   const tr=rows.insertRow();
+   for(const value of [e.kind,e.id,e.details.join('\n')||'No non-key fields'])tr.insertCell().textContent=value;
+  }
+  table.hidden=!x.changes.length;
+  if(x.changes.length>200)status.textContent+=' · Showing the first 200 changes';
+ }catch(e){status.textContent=e.message;status.className='error';}
+}
+$('compare').addEventListener('click',display);
+$('sample').addEventListener('click',()=>{
+ $('before').value='id,item,quantity,note\n01,Adapters,4,"Shelf, A"\n02,Cables,7,Box B\n03,Monitors,2,Desk\n';
+ $('after').value='item,id,quantity,note\nAdapters,01,5,"Shelf, A"\nMonitors,03,2,Desk\nKeyboards,04,3,Box C\n';$('key').value='id';display();
+});
+$('clear').addEventListener('click',()=>{
+ $('before').value=$('after').value='';$('key').value='id';$('rows').replaceChildren();$('table').hidden=true;$('schema').hidden=true;
+ $('status').className='';$('status').textContent='Paste two CSV exports or load the sample.';$('before').focus();
+});
+for(const id of ['before','after','key'])$(id).addEventListener('input',()=>{$('rows').replaceChildren();$('table').hidden=true;$('schema').hidden=true;$('status').className='';$('status').textContent='Input changed. Run Compare again.'});
+</script></html>
